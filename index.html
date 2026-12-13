@@ -326,7 +326,57 @@ const MapCol=(()=>{
     }
     return false;
   }
-  return {setTriangles,addTriangles,pushOut,near,blocked,count:()=>N,lowY:()=>lowY};
+  // swept queries for the VR movement
+  function gather(x0,y0,z0,x1,y1,z1){
+    const out=[];stampN++;
+    for(let ix=Math.floor(x0/CELL);ix<=Math.floor(x1/CELL);ix++)for(let iy=Math.floor(y0/CELL);iy<=Math.floor(y1/CELL);iy++)for(let iz=Math.floor(z0/CELL);iz<=Math.floor(z1/CELL);iz++){
+      const L=grid.get(key(ix,iy,iz));if(!L)continue;
+      for(const t of L)if(stamp[t]!==stampN){stamp[t]=stampN;out.push(t)}
+    }
+    return out;
+  }
+  // first thing a sphere of radius r hits going from o along dir (unit) for up to max. Distance to a triangle is convex along a line, so this never overshoots.
+  function sphereCast(o,r,dir,max){
+    const ex=o.x+dir.x*max,ey=o.y+dir.y*max,ez=o.z+dir.z*max;
+    let best=null,bt=max;
+    for(const tri of gather(Math.min(o.x,ex)-r,Math.min(o.y,ey)-r,Math.min(o.z,ez)-r,Math.max(o.x,ex)+r,Math.max(o.y,ey)+r,Math.max(o.z,ez)+r)){
+      let s=0;
+      for(let it=0;it<32;it++){
+        const px=o.x+dir.x*s,py=o.y+dir.y*s,pz=o.z+dir.z*s;
+        closest(px,py,pz,tri);
+        const dx=px-qx,dy=py-qy,dz=pz-qz,d=Math.hypot(dx,dy,dz);
+        if(d<1e-7)break;
+        const approach=-(dx*dir.x+dy*dir.y+dz*dir.z)/d;
+        if(approach<=1e-6)break; // moving away or parallel
+        if(d-r<1e-4){if(s<=bt){bt=s;best={distance:s,point:{x:qx,y:qy,z:qz},normal:{x:dx/d,y:dy/d,z:dz/d}}}break}
+        s+=(d-r)/approach;
+        if(s>bt)break;
+      }
+    }
+    return best;
+  }
+  function raycast(o,dir,max){
+    const dx=dir.x*max,dy=dir.y*max,dz=dir.z*max;
+    let best=null,bs=Infinity;
+    for(const t of gather(Math.min(o.x,o.x+dx),Math.min(o.y,o.y+dy),Math.min(o.z,o.z+dz),Math.max(o.x,o.x+dx),Math.max(o.y,o.y+dy),Math.max(o.z,o.z+dz))){
+      if(!segTri(o.x,o.y,o.z,dx,dy,dz,t))continue;
+      const k=t*9,ux=T[k+3]-T[k],uy=T[k+4]-T[k+1],uz=T[k+5]-T[k+2],vx=T[k+6]-T[k],vy=T[k+7]-T[k+1],vz=T[k+8]-T[k+2];
+      let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+      const den=nx*dir.x+ny*dir.y+nz*dir.z;if(Math.abs(den)<1e-9)continue;
+      const s=(nx*(T[k]-o.x)+ny*(T[k+1]-o.y)+nz*(T[k+2]-o.z))/den;
+      if(s<bs){bs=s;const f=den>0?-1:1;best={distance:s,point:{x:o.x+dir.x*s,y:o.y+dir.y*s,z:o.z+dir.z*s},normal:{x:nx*f,y:ny*f,z:nz*f}}}
+    }
+    return best;
+  }
+  function closestPoint(p,max){
+    let best=null,bd=max;
+    for(const t of gather(p.x-max,p.y-max,p.z-max,p.x+max,p.y+max,p.z+max)){
+      closest(p.x,p.y,p.z,t);const d=Math.hypot(p.x-qx,p.y-qy,p.z-qz);
+      if(d<bd){bd=d;best={distance:d,point:{x:qx,y:qy,z:qz}}}
+    }
+    return best;
+  }
+  return {setTriangles,addTriangles,pushOut,near,blocked,sphereCast,raycast,closestPoint,count:()=>N,lowY:()=>lowY};
 })();
 const MAX_SUBSTEPS=40;
 // move `pos` by (dx,dy,dz), never more than a third of the body radius between collision checks so nothing can tunnel
@@ -1064,7 +1114,7 @@ const MAX_PLAYERS=10,PEEROPTS={host:'peerserver-fr27.onrender.com',port:443,path
 let pubSlot=1,pubCode=''; // public lobbies: slot 1 is the original lobby, a full lobby sends you to the next slot; every public lobby has its own random 4-character code
 const PUB_SLOTS=30,genCode=()=>{const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let c='';for(let i=0;i<4;i++)c+=a[Math.floor(Math.random()*a.length)];return c};
 let HOST_ID=BASE_ID,roomCode=''; // HOST_ID = the lobby name; roomCode = private code you entered ('' = public lobby)
-const remotes=new Map(),alias=new Map(),_tv=V(),_X=V(1,0,0),_Z=V(0,0,1);let netT=0,netHeadPitch=0,netHeadRoll=0;
+const remotes=new Map(),alias=new Map(),_tv=V(),_X=V(1,0,0),_Z=V(0,0,1);let netT=0,netHeadPitch=0,netHeadRoll=0,netLook=null;
 const key_=id=>alias.get(id)||id,fl=a=>a.map(v=>Math.round(v*100)/100);
 const mpEl=document.createElement('div');mpEl.id='mp';
 mpEl.innerHTML='<div id="mptabs"><button id="tabLobby" class="on">Lobby</button><button id="tabNames">Names and codes</button></div><div id="paneLobby"><div id="mpstat">Connecting...</div><small>Public lobby by default, or enter a private code on the Names and codes tab (up to 10 players per room).</small><br>Game mode <select id="gm"><option value="free">Casual</option><option value="tag">Tag</option></select><div id="gmnote"></div><button id="micbtn"></button><button id="hearbtn"></button><button id="sfxbtn"></button></div><div id="paneNames" style="display:none"><b>Your name</b><br><input id="mpname" maxlength="14"><br><small>Shows on your chest.</small><br><br><b>Private code</b><br><input id="codein" maxlength="16" placeholder="room code"><br><button id="codego">Join</button> <button id="codepub">Public lobby</button><div id="codestat">Now in: Public lobby</div><small>Friends who type the same code play together.</small><br><br><b>Account</b><br><div id="acctStat">Sign up for a chance to get exclusive cosmetics!</div><div id="acctForm"><input id="acctEmail" type="email" autocomplete="email" placeholder="email"><br><input id="acctPass" type="password" autocomplete="current-password" placeholder="password"><br><button id="acctIn">Sign in</button><button id="acctUp">Sign up</button><button id="acctDiscord">Discord</button><button id="acctGoogle">Google</button></div><button id="acctOut" style="display:none">Sign out</button><small>Sign up to get a chance at exclusive cosmetics.</small></div>';
@@ -1454,7 +1504,8 @@ function onData(id0,d){
     const r=addRemote(id),ry=finiteN(d.r,0);
     if(!r.tp){r.pos.set(d.p[0],d.p[1],d.p[2]);r.ry=ry;r.h[0].set(d.h[0],d.h[1],d.h[2]);r.h[1].set(d.h[3],d.h[4],d.h[5])}
     const sc=finiteN(d.s,1);
-    r.tp={p:d.p.slice(0,3),h:d.h.slice(0,6),r:ry,s:(sc>0.1&&sc<10)?sc:1,hp:finiteN(d.hp,0),hr:Math.max(-0.8,Math.min(0.8,finiteN(d.hr,0)))}}
+    r.tp={p:d.p.slice(0,3),h:d.h.slice(0,6),r:ry,s:(sc>0.1&&sc<10)?sc:1,hp:finiteN(d.hp,0),hr:Math.max(-0.8,Math.min(0.8,finiteN(d.hr,0))),
+      hy:finiteN(d.hy,0),bx:finiteN(d.bx,0),bz:finiteN(d.bz,0)}}
   else if(d.t==='peers'&&net){
     if(!fromHost||!Array.isArray(d.ids))return;
     if(Number.isFinite(d.seq)&&net.seq===9999){net.seq=d.seq;netSend({t:'q',seq:d.seq})}
@@ -1547,7 +1598,7 @@ function stepRemotes(dt){
   const k=Math.min(1,12*dt);
   remotes.forEach(r=>{const d=r.tp;if(!d)return;
     r.pos.lerp(_tv.set(d.p[0],d.p[1],d.p[2]),k);r.ry+=Math.atan2(Math.sin(d.r-r.ry),Math.cos(d.r-r.ry))*k;
-    r.g.group.position.copy(r.pos);r.g.group.scale.setScalar(d.s||1);r.g.group.rotation.y=r.ry;if(r.headBaseQ)r.g.rig.head.quaternion.copy(r.headBaseQ).multiply(_rq1.setFromAxisAngle(_X,-(d.hp||0))).multiply(_rq2.setFromAxisAngle(_Z,-(d.hr||0)));r.g.group.updateMatrixWorld(true);
+    r.g.group.position.copy(r.pos);r.g.group.scale.setScalar(d.s||1);r.g.group.rotation.set(d.bx||0,r.ry,d.bz||0,'YXZ');if(r.headBaseQ)r.g.rig.head.quaternion.copy(r.headBaseQ).multiply(_rq1.setFromAxisAngle(_Y,d.hy||0)).multiply(_rq1.setFromAxisAngle(_X,-(d.hp||0))).multiply(_rq2.setFromAxisAngle(_Z,-(d.hr||0)));r.g.group.updateMatrixWorld(true);
     const yaw=r.ry-PI;_fw.set(-Math.sin(yaw),0,-Math.cos(yaw));_rt.set(Math.cos(yaw),0,-Math.sin(yaw));
     for(let i=0;i<2;i++){r.h[i].lerp(_tv.set(d.h[i*3],d.h[i*3+1],d.h[i*3+2]),k);
       _pole.set(0,-.6,0).addScaledVector(_rt,i?.6:-.6).addScaledVector(_fw,-.5);ik(r.g,i,r.h[i],_pole)}
@@ -1561,7 +1612,8 @@ function netTick(dt){
   remotes.forEach((r,id)=>{if(now-r.last>15000){net.conns.forEach((c,k)=>{if(key_(k)===id){try{c.close()}catch(e){}net.conns.delete(k);if(isHostKey(k)&&!net.host)claimHost()}});dropRemote(id)}});
   netT-=dt;if(netT>0||!net.conns.size)return;netT=1/15;
   const g=P.g.group,a=P.g.rig.wrist[0].getWorldPosition(V()),b=P.g.rig.wrist[1].getWorldPosition(V());
-  netSend({t:'s',p:fl([g.position.x,g.position.y,g.position.z]),r:Math.round(g.rotation.y*100)/100,h:fl([a.x,a.y,a.z,b.x,b.y,b.z]),s:SIZE,hp:Math.round(netHeadPitch*100)/100,hr:Math.round(netHeadRoll*100)/100});
+  netSend({t:'s',p:fl([g.position.x,g.position.y,g.position.z]),r:Math.round(g.rotation.y*100)/100,h:fl([a.x,a.y,a.z,b.x,b.y,b.z]),s:SIZE,hp:Math.round((netLook?netLook.p:netHeadPitch)*100)/100,hr:Math.round((netLook?netLook.r:netHeadRoll)*100)/100,
+    hy:netLook?Math.round(netLook.y*100)/100:0,bx:netLook?Math.round(g.rotation.x*100)/100:0,bz:netLook?Math.round(g.rotation.z*100)/100:0});
 }
 // ---------- names and codes tab: enter a private code to play in your own lobby ----------
 const cleanCode=c=>String(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);
@@ -2476,7 +2528,7 @@ renderer.xr.addEventListener('sessionstart',()=>{
   rig.scale.setScalar(VS*SIZE);rig.position.set(P.pos.x,hgt(P.pos.x,P.pos.z)+0.5*SIZE,P.pos.z);
   P.vel.set(0,0,0);P.hist=[];P.g.group.scale.setScalar(SIZE);setHead(1);headS=1;tpOff.set(0,0,0);vrInit=true;vrHave=false;vrBad=false;$('help').style.display='none'});
 renderer.xr.addEventListener('sessionend',()=>{rig.scale.setScalar(1);rig.position.set(0,0,0);rig.rotation.set(0,0,0);
-  setHead(1);P.g.rig.head.quaternion.copy(_headBaseQ);tpOff.set(0,0,0);[0,1].forEach(k=>{P.g.rig.upper[k].scale.set(1,1,1);P.g.rig.wrist[k].scale.copy(P.g.rig.ws0[k]);P.g.rig.wrist[k].matrixAutoUpdate=true});reset();if(!locked)$('help').style.display='flex'});
+  setHead(1);P.g.rig.head.quaternion.copy(_headBaseQ);tpOff.set(0,0,0);netLook=null;P.g.group.rotation.set(0,0,0);[0,1].forEach(k=>{P.g.rig.upper[k].scale.set(1,1,1);P.g.rig.wrist[k].scale.copy(P.g.rig.ws0[k]);P.g.rig.wrist[k].matrixAutoUpdate=true});reset();if(!locked)$('help').style.display='flex'});
 const _hd=V();
 // Track headset pitch on the avatar's head bone without tilting the torso.
 const _headBaseQ=P.g.rig.head.quaternion.clone(),_headWorldQ=new THREE.Quaternion(),_rigWorldQ=new THREE.Quaternion(),_headLocalQ=new THREE.Quaternion(),_headPitchQ=new THREE.Quaternion(),_headPitchAxis=V(1,0,0),_headRollQ=new THREE.Quaternion(),_headRollAxis=V(0,0,1);
@@ -2484,6 +2536,176 @@ const SNAP=PI/6,SMOOTH=PI*0.6,_Y=V(0,1,0),TURN_NAMES=['Off','Snap','Smooth'];let
 let turnMode=1; // 0 = off, 1 = snap, 2 = smooth (right stick left/right)
 try{const sv=localStorage.getItem('monkeTurn');if(sv!==null&&+sv>=0&&+sv<=2)turnMode=+sv}catch(e){}
 const _vrEye=V(),_vrEyeO=V(),_vrEyeT=V(),_pepN=V();
+// ---------- VR locomotion: GorillaLocomotion.Player (push off with your hands), against the real map ----------
+// Lengths, speeds and gravity are multiplied by VS so it feels the same in this bigger-armed world.
+const GT={history:8,maxArm:1.5*VS,unStick:1*VS,velLimit:0.4*VS,maxJump:7.5*VS,jumpMul:1.25,handR:RH,handOffset:0.04619139*VS,
+  slide:0.03,precision:0.995,gravity:7.6*VS,wallPush:1.5*VS,headR:0.15*VS};
+const BODY_SPHERES=[0,-0.205,-0.355].map(y=>[y*VS,0.15*VS]);
+const gtV=p=>V(p.x,p.y,p.z);
+function gtSphereCast(o,r,move,max){const l=move.length();if(l<1e-9||max<=0)return null;const h=MapCol.sphereCast(o,r,move.clone().divideScalar(l),max);
+  return h&&{distance:h.distance,point:gtV(h.point),normal:gtV(h.normal)}}
+function gtRaycast(o,move,max){const l=move.length();if(l<1e-9)return null;const h=MapCol.raycast(o,move.clone().divideScalar(l),max);
+  return h&&{distance:h.distance,point:gtV(h.point),normal:gtV(h.normal)}}
+function gtHeadWorld(){return rig.localToWorld(renderer.xr.getCamera().position.clone())}
+const GT_DOWN=V(0,-0.5,-0.3);
+const GorillaMove={
+  velocity:P.vel,history:[],index:0,average:V(),last:[V(),V()],lastHead:V(),lastPosition:V(),was:[false,false],had:[false,false],
+  rawHand(i){ // controller position in the world (null if that controller is gone)
+    const bh=byHand[i];if(!bh)return null;
+    const p=rig.localToWorld(bh.grip.position.clone());
+    return p.add(V(i?GT.handOffset:-GT.handOffset,0,0).applyQuaternion(bh.grip.getWorldQuaternion(new THREE.Quaternion())));
+  },
+  curHand(i){
+    const h=gtHeadWorld(),p=this.rawHand(i)||h.clone().add(GT_DOWN),d=p.clone().sub(h);
+    return d.length()<GT.maxArm?p:h.add(d.setLength(GT.maxArm));
+  },
+  init(){
+    this.history=Array.from({length:GT.history},()=>V());this.index=0;this.average.set(0,0,0);
+    const h=gtHeadWorld();
+    for(let i=0;i<2;i++){this.was[i]=false;this.had[i]=!!byHand[i];
+      const p=this.curHand(i),d=p.clone().sub(h),hit=d.length()>1e-4&&gtSphereCast(h,GT.handR,d,d.length());
+      this.last[i].copy(hit?h.clone().add(d.setLength(hit.distance)):p)}
+    this.lastHead.copy(h);this.lastPosition.copy(rig.position);
+  },
+  sweep(start,r,move,precision){
+    const dist=move.length(),rr=r*precision;
+    let h=gtSphereCast(start,rr,move,(1-precision)*r+dist);
+    if(h){
+      let end=h.point.clone().addScaledVector(h.normal,r);
+      const dir=end.clone().sub(start),extra=(1-precision*precision)*r;
+      const inner=gtSphereCast(start,rr*precision,dir,extra+dir.length());
+      if(inner){end=start.clone().addScaledVector(dir.clone().normalize(),Math.max(h.distance-extra,0));h=inner}
+      else{const ray=gtRaycast(start,dir,rr*precision*0.999+dir.length());if(ray)return {hit:true,end:start.clone(),info:ray}}
+      return {hit:true,end,info:h};
+    }
+    const ray=gtRaycast(start,move,rr*0.999+dist);
+    return ray?{hit:true,end:start.clone(),info:ray}:{hit:false};
+  },
+  cast(start,r,move,precision,single){
+    const rr=r*precision,a=this.sweep(start,rr,move,precision);
+    if(a.hit){
+      const first=a.end.clone(),target=start.clone().add(move);
+      const slide=target.clone().sub(first).projectOnPlane(a.info.normal).multiplyScalar(single?0.001:GT.slide);
+      const b=this.sweep(first,r,slide,precision*precision);if(b.hit)return {hit:true,end:b.end};
+      const slid=first.clone().add(slide),c=this.sweep(slid,r,target.clone().sub(slid),precision*precision*precision);
+      return {hit:true,end:c.hit?c.end:first};
+    }
+    const m2=move.lengthSq()>0?move.clone().setLength(rr*0.34+move.length()):move.clone();
+    const b=this.sweep(start,rr*0.66,m2,precision*0.66);
+    return b.hit?{hit:true,end:start.clone()}:{hit:false};
+  },
+  body(dt){ // gravity + head sphere and body capsule against the map
+    this.velocity.y-=GT.gravity*dt;
+    const disp=this.velocity.clone().multiplyScalar(dt);let impact=0;
+    for(let it=0;it<3&&disp.lengthSq()>1e-12;it++){
+      let best=null;
+      for(const [off,r] of BODY_SPHERES){const c=gtHeadWorld();c.y+=off;const h=gtSphereCast(c,r,disp,disp.length());if(h&&(!best||h.distance<best.distance))best=h}
+      if(!best){rig.position.add(disp);break}
+      const len=disp.length(),travel=Math.max(best.distance-0.002,0),n=best.normal;
+      rig.position.addScaledVector(disp.clone().divideScalar(len),travel);rig.updateMatrixWorld(true);
+      disp.multiplyScalar(1-travel/len).projectOnPlane(n);
+      const vn=this.velocity.dot(n);
+      if(vn<0){
+        if(n.y>0.5)impact=Math.max(impact,-vn);
+        this.velocity.addScaledVector(n,-vn);
+        const tang=this.velocity.clone().projectOnPlane(n),ts=tang.length();
+        if(ts>0)this.velocity.sub(tang.multiplyScalar(Math.min(1,0.6*-vn/ts)));
+      }
+    }
+    rig.updateMatrixWorld(true);
+    for(const [off,r] of BODY_SPHERES){
+      const c=gtHeadWorld();c.y+=off;const info=MapCol.closestPoint(c,r);
+      if(info){
+        const n=info.distance>1e-6?c.clone().sub(gtV(info.point)).divideScalar(info.distance):V(0,1,0);
+        rig.position.addScaledVector(n,Math.min(r-info.distance,GT.wallPush*dt*4));rig.updateMatrixWorld(true);
+        const vn=this.velocity.dot(n);if(vn<0)this.velocity.addScaledVector(n,-vn);
+      }
+    }
+    if(impact>4)landSfx(impact);
+  },
+  update(dt){
+    const prec=GT.precision,r=GT.handR,gravity=V(0,-2*9.8*VS*dt*dt,0);
+    const moves=[V(),V()],hit=[false,false],have=[!!byHand[0],!!byHand[1]];
+    for(let i=0;i<2;i++){
+      if(!have[i]||!this.had[i]){this.last[i].copy(this.curHand(i));this.was[i]=false;this.had[i]=have[i];if(!have[i])continue}
+      const res=this.cast(this.last[i],r,gravity.clone().add(this.curHand(i).sub(this.last[i])),prec,true);
+      if(res.hit){moves[i].copy(this.was[i]?this.last[i]:res.end).sub(this.curHand(i));hit[i]=true;this.velocity.set(0,0,0)}
+    }
+    let move=moves[0].add(moves[1]);
+    if((hit[0]||this.was[0])&&(hit[1]||this.was[1]))move.multiplyScalar(0.5);
+    const head=gtHeadWorld(),hc=this.cast(this.lastHead,GT.headR,move.clone().add(head).sub(this.lastHead),prec,false);
+    if(hc.hit){
+      move=hc.end.clone().sub(this.lastHead);
+      const dir=move.clone().add(head.clone().sub(this.lastHead));
+      if(gtRaycast(this.lastHead,dir,dir.length()+GT.headR*prec*0.999))move=this.lastHead.clone().sub(head);
+    }
+    rig.position.add(move);rig.updateMatrixWorld(true);
+    this.lastHead.copy(gtHeadWorld());
+    const touching=[false,false];
+    for(let i=0;i<2;i++){
+      const o=1-i,single=!((hit[i]||this.was[i])&&(hit[o]||this.was[o]));
+      const res=have[i]?this.cast(this.last[i],r,this.curHand(i).sub(this.last[i]),prec,single):{hit:false};
+      if(res.hit){this.last[i].copy(res.end);touching[i]=true}else{this.last[i].copy(this.curHand(i));touching[i]=hit[i]}
+    }
+    // velocity history -> jump
+    this.index=(this.index+1)%GT.history;
+    const cur=rig.position.clone().sub(this.lastPosition).divideScalar(Math.max(dt,1e-4));
+    this.average.add(cur.clone().sub(this.history[this.index]).divideScalar(GT.history));
+    this.history[this.index]=cur;this.lastPosition.copy(rig.position);
+    if(touching[0]||touching[1]){
+      const m=this.average.length();
+      if(m>GT.velLimit)this.velocity.copy(this.average).setLength(Math.min(m*GT.jumpMul,GT.maxJump));
+    }
+    for(let i=0;i<2;i++){ // a hand dragged too far from where it is stuck comes loose
+      if(!touching[i])continue;
+      const c=this.curHand(i);
+      if(c.distanceTo(this.last[i])>GT.unStick){
+        const h=gtHeadWorld(),dir=c.clone().sub(h);
+        if(!gtSphereCast(h,r*prec,dir,dir.length()-r)){this.last[i].copy(c);touching[i]=false}
+      }
+    }
+    for(let i=0;i<2;i++){
+      if(touching[i]&&!this.was[i]){handHit(i,this.average.length());if(byHand[i])pulse(byHand[i].gp)}
+      if(!touching[i])P.ht[i]=false;
+      this.was[i]=P.touch[i]=touching[i];
+    }
+  },
+  turn(q,pivot){ // keep the hand anchors and velocity history lined up after a snap / smooth turn
+    this.average.applyQuaternion(q);this.history.forEach(v=>v.applyQuaternion(q));
+    for(const v of [this.lastPosition,this.lastHead,this.last[0],this.last[1]])v.sub(pivot).applyQuaternion(q).add(pivot);
+  }
+};
+// ---------- VR body: the body turns after the head and leans a little with it; elbows follow the hands ----------
+const BODY={turnSmoothing:8,tiltFollow:0.3,elbowFollowsHand:0.3};
+const vrBody={yaw:0,tilt:new THREE.Quaternion(),pole:[null,null],fresh:true};
+const _qPI=new THREE.Quaternion().setFromAxisAngle(V(0,1,0),PI),_bodyQ=new THREE.Quaternion(),_relE=new THREE.Euler();
+function driveBody(eye,headQ,dt){
+  const f=V(0,0,-1).applyQuaternion(headQ),flat=V(f.x,0,f.z);
+  if(flat.lengthSq()<0.08){const up=V(0,1,0).applyQuaternion(headQ),sign=f.y>=0?-1:1;flat.set(up.x*sign,0,up.z*sign)}
+  const headYaw=flat.lengthSq()>1e-5?Math.atan2(-flat.x,-flat.z):vrBody.yaw;
+  const k=vrBody.fresh?1:1-Math.exp(-BODY.turnSmoothing*dt);vrBody.fresh=false;
+  vrBody.yaw+=Math.atan2(Math.sin(headYaw-vrBody.yaw),Math.cos(headYaw-vrBody.yaw))*k;
+  const lean=new THREE.Quaternion().setFromAxisAngle(V(0,1,0),headYaw).invert().multiply(headQ);
+  vrBody.tilt.slerp(new THREE.Quaternion().slerp(lean,BODY.tiltFollow),k);
+  _bodyQ.setFromAxisAngle(V(0,1,0),vrBody.yaw).multiply(vrBody.tilt);
+  const gg=P.g.group,h=P.g.rig.head;
+  gg.rotation.order='YXZ'; // so rotation.y stays the yaw that gets sent to other players
+  gg.quaternion.copy(_bodyQ).multiply(_qPI);
+  _relE.setFromQuaternion(_bodyQ.clone().invert().multiply(headQ),'YXZ'); // where the head looks compared to the body
+  netLook={y:_relE.y,p:_relE.x,r:_relE.z};
+  h.quaternion.copy(_headBaseQ);gg.position.set(0,0,0);gg.updateMatrixWorld(true);
+  h.getWorldPosition(_vrEye);_vrEye.add(_vrEyeO.copy(EYE_OFF).applyQuaternion(gg.quaternion).multiplyScalar(SIZE));
+  gg.position.copy(eye).sub(_vrEye);
+  h.quaternion.copy(_headBaseQ).multiply(_headPitchQ.setFromAxisAngle(_Y,netLook.y))
+    .multiply(_headPitchQ.setFromAxisAngle(_headPitchAxis,-netLook.p)).multiply(_headRollQ.setFromAxisAngle(_headRollAxis,-netLook.r));
+  gg.updateMatrixWorld(true);
+}
+function elbowPole(k,handQ,dt){
+  const p=V(k?0.35:-0.35,-0.6,0.15).applyQuaternion(_bodyQ).normalize();
+  p.multiplyScalar(1-BODY.elbowFollowsHand).addScaledVector(V(0,0,-1).applyQuaternion(handQ),-BODY.elbowFollowsHand).normalize();
+  if(!vrBody.pole[k])vrBody.pole[k]=p.clone();else vrBody.pole[k].lerp(p,1-Math.exp(-20*dt)).normalize();
+  return vrBody.pole[k];
+}
 function stepVR(dt){
   rig.position.sub(tpOff);rig.updateMatrixWorld(true);const xc=renderer.xr.getCamera();
   const head=()=>rig.localToWorld(_hd.copy(xc.position));
@@ -2496,7 +2718,7 @@ function stepVR(dt){
   P.g.group.scale.setScalar(SIZE);const Rs=R*SIZE,RHs=RH*SIZE;
   // Pose is back (headset put on again) or it jumped (recenter / tracking glitch): slide the play space so your head is exactly where it was
   // before, instead of letting the body teleport (that is what dropped you under the map).
-  if(vrHave&&(vrBad||xc.position.distanceTo(vrLastLocal)>0.6)){head();rig.position.add(vrLastWorld.clone().sub(_hd));rig.updateMatrixWorld(true);P.vel.set(0,0,0);P.hist=[];vrPrev[0]=vrPrev[1]=null}
+  if(vrHave&&(vrBad||xc.position.distanceTo(vrLastLocal)>0.6)){head();rig.position.add(vrLastWorld.clone().sub(_hd));rig.updateMatrixWorld(true);P.vel.set(0,0,0);GorillaMove.init()}
   vrBad=false;
   if(Math.abs(rig.scale.x-VS*SIZE)>1e-6){ // size changed: rescale the rig around your head so you stay where you are
     head();const H=_hd.clone();rig.scale.setScalar(VS*SIZE);rig.updateMatrixWorld(true);head();rig.position.add(H.sub(_hd));rig.updateMatrixWorld(true);P.hist=[]}
@@ -2506,77 +2728,24 @@ function stepVR(dt){
     else vrSnap=false;
     if(tn&&!menuOpen){ // spin the whole rig around your head so you stay put (your flight direction is NOT rotated)
       head();const H=_hd.clone();rig.rotation.y+=tn;rig.position.sub(H).applyAxisAngle(_Y,tn).add(H);rig.updateMatrixWorld(true);
-      for(let k=0;k<2;k++)if(vrPrev[k])vrPrev[k].applyAxisAngle(_Y,tn)}}
-  head();const pb=_hd.clone();pb.y-=0.5*SIZE;
-  if(vrInit){rig.position.y+=hgt(pb.x,pb.z)+Rs-BODY_LIFT*SIZE-pb.y;vrInit=false;rig.updateMatrixWorld(true);head();pb.copy(_hd);pb.y-=0.5*SIZE}
-  const hp=_hd.clone(),disp=V(),w=[null,null];let touching=false;
-  for(let k=0;k<2;k++){
-    P.touch[k]=false;const bh=byHand[k];if(!bh){vrPrev[k]=null;continue}
-    w[k]=rig.localToWorld(bh.grip.position.clone());const ow=w[k].clone().sub(hp);
-    if(!vrPrev[k])vrPrev[k]=ow.clone();
-    if(pepVR){ // Pepper: bigger grab range, and a hand pulling AWAY from the surface lets go instead of sticking
-      const hd=ow.clone().sub(vrPrev[k]),nr=RHs+0.03+PEP.REACH*SIZE;
-      if(pepCool[k]>0){pepCool[k]-=dt;P.ht[k]=false;vrPrev[k].copy(ow);continue}
-      if(MapCol.near(w[k].x,w[k].y,w[k].z,nr)){
-        const n=handNormal(w[k].x,w[k].y,w[k].z,nr,_pepN);
-        if(n&&hd.dot(n)>PEP.RELEASE*SIZE*dt){pepCool[k]=PEP.COOL;P.ht[k]=false}
-        else{disp.sub(hd);touching=true;P.touch[k]=true;handHit(k,hd.length()/dt)}
-      }else P.ht[k]=false;
-      vrPrev[k].copy(ow);continue;
-    }
-    if(MapCol.near(w[k].x,w[k].y,w[k].z,RHs+0.03)){disp.sub(ow.clone().sub(vrPrev[k]));touching=true;P.touch[k]=true;handHit(k,ow.clone().sub(vrPrev[k]).length()/dt)}else P.ht[k]=false;
-    vrPrev[k].copy(ow);
-  }
-  const mv=V();
-  if(touching){
-    if(pepVR){const lim=PEP.MAXV*SIZE*dt*PEP.STEP;if(disp.length()>lim)disp.setLength(lim)} // no single-frame launches (flying glitch)
-    mv.copy(disp);
-    for(let k=0;k<2;k++)if(P.touch[k]){
-      _hpos.x=w[k].x+mv.x;_hpos.y=w[k].y+mv.y;_hpos.z=w[k].z+mv.z;const hx=_hpos.x,hy=_hpos.y,hz=_hpos.z;
-      MapCol.pushOut(_hpos,RHs,null);
-      let cx=_hpos.x-hx,cy=_hpos.y-hy,cz=_hpos.z-hz;const cl=Math.hypot(cx,cy,cz),mxc=0.3*SIZE;
-      if(cl>mxc){const f=mxc/cl;cx*=f;cy*=f;cz*=f}
-      mv.x+=cx;mv.y+=cy;mv.z+=cz;
-    }
-    P.hist.push(mv.clone().divideScalar(dt));if(P.hist.length>5)P.hist.shift();
-    P.vel.set(0,0,0);P.hist.forEach(v=>P.vel.add(v));P.vel.divideScalar(P.hist.length);
-    {const mx=(pepVR?PEP.MAXV:MAXV)*SIZE;if(P.vel.length()>mx)P.vel.setLength(mx)}
-  }else{
-    if(P.was){const mx=(pepVR?PEP.MAXV:MAXV)*SIZE;P.vel.multiplyScalar(pepVR?PEP.FLING:1.12);if(P.vel.length()>mx)P.vel.setLength(mx);whooshSfx(P.vel.length())}
-    P.hist=[];P.vel.y-=GRAV*SIZE*dt;
-    {const sp=P.vel.length(),cap=60*SIZE;if(sp>cap)P.vel.multiplyScalar(cap/sp)}
-    mv.copy(P.vel).multiplyScalar(dt);
-  }
-  P.was=touching;
-  _contacts.length=0;
-  {const bp=pb.clone();moveBodyAt(bp,mv.x,mv.y,mv.z,Rs,_contacts);mv.copy(bp).sub(pb)}
-  {const cr=bodyResponse(P.vel,_contacts);
-    if(cr.ground&&!touching){if(cr.impact>4)landSfx(cr.impact);const f=Math.max(0,1-5*dt);P.vel.x*=f;P.vel.z*=f;
-      if(cr.gy>0.7&&P.vel.length()<1.5)P.vel.set(0,0,0)}}
-  const pn=pb.clone().add(mv);
-  if(Math.abs(pn.x)>68){mv.x+=Math.sign(pn.x)*68-pn.x;P.vel.x=0}
-  if(Math.abs(pn.z)>68){mv.z+=Math.sign(pn.z)*68-pn.z;P.vel.z=0}
-  rig.position.add(mv);P.pos.copy(pb).add(mv);
-  const gg=P.g.group;
-  // Keep the body upright and facing the headset's yaw; apply looking up/down only to the head bone.
-  _headLocalQ.copy(xc.quaternion); // headset pose relative to the rig; the rig's own turn is added to vrYaw below
-  _eu.setFromQuaternion(_headLocalQ,'YXZ');
-  const headPitch=Math.max(-1.0,Math.min(1.0,_eu.x));netHeadPitch=headPitch;
-  const headRoll=Math.max(-0.8,Math.min(0.8,_eu.z));netHeadRoll=headRoll; // ear-to-shoulder tilt
-  vrYaw=_eu.y+rig.rotation.y;
-  _fw.set(-Math.sin(vrYaw),0,-Math.cos(vrYaw));_rt.set(Math.cos(vrYaw),0,-Math.sin(vrYaw));
-  // Same camera logic as PC: the eye is the head bone + EYE_OFF (body space). In VR the headset IS the eye, so instead of
-  // hanging the body a fixed distance below/behind the headset, slide the avatar until its head bone + EYE_OFF lands exactly on the headset.
-  gg.position.copy(P.pos);gg.rotation.y=vrYaw+PI;
-  P.g.rig.head.quaternion.copy(_headBaseQ); // measure with an un-tilted head so looking up/down doesn't shove the body around
-  gg.updateMatrixWorld(true);P.g.rig.head.updateWorldMatrix(true,false);
-  P.g.rig.head.getWorldPosition(_vrEye);_vrEye.add(_vrEyeO.copy(EYE_OFF).applyQuaternion(gg.quaternion).multiplyScalar(SIZE));
-  gg.position.add(_vrEyeT.copy(hp).add(mv).sub(_vrEye)); // headset position after this frame's movement minus where the PC-style eye would be
-  P.g.rig.head.quaternion.copy(_headBaseQ).multiply(_headPitchQ.setFromAxisAngle(_headPitchAxis,-headPitch)).multiply(_headRollQ.setFromAxisAngle(_headRollAxis,-headRoll));
-  gg.updateMatrixWorld(true);
-  for(let k=0;k<2;k++)if(w[k]){
-    _pole.set(0,-0.6,0).addScaledVector(_rt,k?0.6:-0.6).addScaledVector(_fw,-0.5);
-    ik(P.g,k,w[k].add(mv),_pole);handRot(P.g,k,byHand[k].grip.getWorldQuaternion(_cq));
+      GorillaMove.turn(new THREE.Quaternion().setFromAxisAngle(_Y,tn),H)}}
+  head();
+  if(vrInit){rig.position.y+=hgt(_hd.x,_hd.z)+0.75*VS-_hd.y;vrInit=false;rig.updateMatrixWorld(true);P.vel.set(0,0,0);GorillaMove.init();vrBody.fresh=true;vrBody.pole=[null,null]}
+  GorillaMove.body(dt);
+  const touched=GorillaMove.was[0]||GorillaMove.was[1];
+  GorillaMove.update(dt);
+  if(touched&&!GorillaMove.was[0]&&!GorillaMove.was[1])whooshSfx(P.vel.length());
+  P.was=GorillaMove.was[0]||GorillaMove.was[1];
+  {head();const x=Math.max(-68,Math.min(68,_hd.x)),z=Math.max(-68,Math.min(68,_hd.z));
+    if(x!==_hd.x){rig.position.x+=x-_hd.x;P.vel.x=0}if(z!==_hd.z){rig.position.z+=z-_hd.z;P.vel.z=0}rig.updateMatrixWorld(true)}
+  head();const eye=_hd.clone();P.pos.copy(eye);P.pos.y-=0.5*SIZE;
+  const headQ=xc.quaternion.clone().premultiply(rig.quaternion);
+  _eu.setFromQuaternion(headQ,'YXZ');
+  netHeadPitch=Math.max(-1.0,Math.min(1.0,_eu.x));netHeadRoll=Math.max(-0.8,Math.min(0.8,_eu.z));vrYaw=_eu.y;
+  driveBody(eye,headQ,dt);
+  for(let k=0;k<2;k++)if(byHand[k]){
+    byHand[k].grip.getWorldQuaternion(_cq);
+    ik(P.g,k,GorillaMove.last[k].clone(),elbowPole(k,_cq,dt));handRot(P.g,k,_cq);
   }
   // Thumbstick click (either joystick) toggles third person. A/B/X/Y stay disabled.
   {let sp=false;for(let k=0;k<2;k++){const g=byHand[k]&&byHand[k].gp;if(g&&g.buttons&&g.buttons[3]&&g.buttons[3].pressed)sp=true}
